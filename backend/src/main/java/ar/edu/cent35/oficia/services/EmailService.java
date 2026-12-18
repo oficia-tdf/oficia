@@ -15,7 +15,15 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.text.Normalizer;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -24,7 +32,10 @@ import javax.mail.internet.MimeMessage;
 import javax.persistence.EntityManager;
 import javax.persistence.PersistenceContext;
 
-/** Correo SMTP: reportes de ruta, recuperación de clave y avisos de cursos nuevos (sólo con consentimiento). */
+/**
+ * Correo: reportes de ruta, recuperación de clave, códigos de registro y avisos de cursos nuevos (sólo con consentimiento).
+ * Se envía por SMTP, o por la API HTTPS de Brevo si hay BREVO_API_KEY (hostings como Railway bloquean el SMTP saliente).
+ */
 @Service
 public class EmailService {
     private static final Logger LOG = LoggerFactory.getLogger(EmailService.class);
@@ -37,13 +48,17 @@ public class EmailService {
     private final String password;
     private final String from;
     private final String fromName;
+    private final String brevoApiKey;
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+    private final ObjectMapper json = new ObjectMapper();
 
     public EmailService(JavaMailSender mailSender, PersonaRepository personas,
                         @Value("${spring.mail.host:}") String host,
                         @Value("${spring.mail.username:}") String username,
                         @Value("${spring.mail.password:}") String password,
                         @Value("${oficia.mail.from:}") String from,
-                        @Value("${oficia.mail.from-name:OficIA}") String fromName) {
+                        @Value("${oficia.mail.from-name:OficIA}") String fromName,
+                        @Value("${BREVO_API_KEY:}") String brevoApiKey) {
         this.mailSender = mailSender;
         this.personas = personas;
         this.host = host == null ? "" : host.trim();
@@ -51,10 +66,16 @@ public class EmailService {
         this.password = password == null ? "" : password;
         this.from = from == null ? "" : from.trim();
         this.fromName = fromName == null || fromName.isBlank() ? "OficIA" : fromName.trim();
+        this.brevoApiKey = brevoApiKey == null ? "" : brevoApiKey.trim();
+    }
+
+    private boolean usaBrevo() {
+        return !brevoApiKey.isBlank() && !from.isBlank();
     }
 
     /** Permite avisar a la interfaz cuando falta SMTP sin intentar una conexión externa. */
     public boolean estaConfigurado() {
+        if (usaBrevo()) return true;
         return !host.isBlank() && !username.isBlank() && !password.isBlank() && !from.isBlank();
     }
 
@@ -412,7 +433,43 @@ public class EmailService {
         return escapado.replaceAll("\\*\\*(.+?)\\*\\*", "<strong style=\"color:#111827\">$1</strong>");
     }
 
+    /** Envío por HTTPS (puerto 443) con la API de Brevo; no depende de que el hosting permita SMTP. */
+    private void enviarPorBrevo(String destinatario, String asunto, String textoPlano, String html) throws Exception {
+        Map<String, Object> cuerpo = new LinkedHashMap<>();
+        Map<String, Object> remitente = new LinkedHashMap<>();
+        remitente.put("name", fromName);
+        remitente.put("email", from);
+        cuerpo.put("sender", remitente);
+        Map<String, Object> para = new LinkedHashMap<>();
+        para.put("email", destinatario);
+        cuerpo.put("to", java.util.Collections.singletonList(para));
+        cuerpo.put("subject", asunto);
+        cuerpo.put("htmlContent", html);
+        cuerpo.put("textContent", textoPlano);
+        HttpRequest pedido = HttpRequest.newBuilder(URI.create("https://api.brevo.com/v3/smtp/email"))
+                .timeout(Duration.ofSeconds(20))
+                .header("accept", "application/json")
+                .header("content-type", "application/json")
+                .header("api-key", brevoApiKey)
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(cuerpo)))
+                .build();
+        HttpResponse<String> respuesta = http.send(pedido, HttpResponse.BodyHandlers.ofString());
+        if (respuesta.statusCode() / 100 != 2) {
+            throw new IllegalStateException("Brevo respondió " + respuesta.statusCode() + ": " + respuesta.body());
+        }
+    }
+
     private void enviarHtml(String destinatario, String asunto, String textoPlano, String html) {
+        if (usaBrevo()) {
+            try {
+                enviarPorBrevo(destinatario, asunto, textoPlano, html);
+                return;
+            } catch (Exception error) {
+                if (error instanceof InterruptedException) Thread.currentThread().interrupt();
+                LOG.error("Falló el envío de correo por Brevo: {}", causaRaiz(error), error);
+                throw new ServicioExternoException("No se pudo enviar el correo. Revisá la configuración del servicio de correo.", error);
+            }
+        }
         try {
             MimeMessage mensaje = mailSender.createMimeMessage();
             MimeMessageHelper helper = new MimeMessageHelper(mensaje, true, "UTF-8");
